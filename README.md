@@ -1,108 +1,98 @@
-# Discord 体验会员申请机器人
+# Discord Role AI Private Channel Bot
 
-这是一个 Discord 机器人，用于管理会员体验权限申请。
+这是基于 `ZRnown/dc_trial` 改造的 Discord 机器人，支持：
 
-## 功能特性
+- 点击按钮自动领取对应身份组
+- 身份组可设置有效天数，也可以设置为不限时
+- 私密频道申请按钮
+- 管理员或服务器主审核同意后自动创建仅申请人可见的频道
+- 私聊机器人、@机器人、或使用 `/ask` 与 DeepSeek API 聊天
 
-- ✨ 体验权限申请：用户可以通过按钮申请体验会员权限
-- ⏰ 查询时长：用户可以查询剩余体验时间
-- 🔄 自动移除：体验时间结束后自动移除身份组
-- 📊 管理员查询：管理员可以查看所有体验用户信息
+## 复用的开源库
 
-## 安装步骤
+- `Rapptz/discord.py`：Discord Bot SDK。当前 16,099 star，未归档，最近更新 2026-07-06。
+- `openai/openai-python`：OpenAI 兼容 API 客户端，用于接入 DeepSeek。当前 31,103 star，未归档，最近更新 2026-07-06。
 
-1. 安装依赖：
+## 安装
+
 ```bash
 pip install -r requirements.txt
-```
-
-2. 配置环境变量：
-   - 复制 `.env.example` 为 `.env`
-   - 填写以下信息：
-     - `DISCORD_TOKEN`: 你的 Discord 机器人 Token
-     - `GUILD_ID`: Discord 服务器 ID
-     - `VIP_ROLE_ID`: 会员身份组 ID
-
-3. 获取 Discord 机器人 Token：
-   - 访问 https://discord.com/developers/applications
-   - 创建新应用或选择现有应用
-   - 在 "Bot" 页面创建机器人并复制 Token
-
-4. 获取服务器 ID 和身份组 ID：
-   - 在 Discord 中启用开发者模式
-   - 右键点击服务器 → 复制服务器 ID
-   - 右键点击身份组 → 复制身份组 ID
-
-5. 邀请机器人到服务器：
-   - 在 Discord 开发者门户中，选择你的应用
-   - 进入 "OAuth2" → "URL Generator"
-   - 选择 `bot` 和 `applications.commands` 权限
-   - 选择以下权限：
-     - Manage Roles（管理身份组）
-     - Send Messages（发送消息）
-     - Use Slash Commands（使用斜杠命令）
-   - 复制生成的 URL 并在浏览器中打开，邀请机器人到服务器
-
-6. 运行机器人：
-```bash
+copy env.example .env
 python bot.py
 ```
 
-## 使用方法
+## Discord 权限
 
-### 发送体验申请消息
+邀请机器人时至少勾选：
 
-在 Discord 服务器中使用以下斜杠命令（需要管理员权限）：
+- `bot`
+- `applications.commands`
+- Manage Roles
+- Manage Channels
+- View Channels
+- Send Messages
+- Read Message History
+- Use Slash Commands
+
+如果要支持 @机器人聊天，需要在 Discord Developer Portal 的 Bot 页面开启：
+
+- Message Content Intent
+- Server Members Intent
+
+机器人身份组必须排在它要发放的身份组上方，否则 Discord 会拒绝发放身份组。
+
+## 环境变量
+
+见 `env.example`。
+
+关键配置：
+
+- `DISCORD_TOKEN`：Discord 机器人 Token
+- `GUILD_ID`：服务器 ID
+- `REVIEW_CHANNEL_ID`：审核消息发送频道；不填时尝试使用服务器系统频道
+- `PRIVATE_CATEGORY_ID`：同意后创建私密频道的分类；可不填
+- `ADMIN_ROLE_ID`：可审核的管理员身份组；服务器主和 Administrator 权限用户始终可审核
+- `DEEPSEEK_API_KEY`：DeepSeek API Key
+- `DEEPSEEK_MODEL`：默认 `deepseek-chat`
+
+## 使用流程
+
+1. 管理员添加可领取身份组：
+
+```text
+/addrole role:@会员 duration_days:0
 ```
-/setup
+
+`duration_days` 不填或填 `0` 表示不限时；填正整数表示多少天后自动移除身份组。
+
+2. 管理员发送身份组领取面板：
+
+```text
+/setup_roles
 ```
 
-**提示**：输入 `/` 后，Discord 会自动显示可用的斜杠命令列表，选择 `setup` 即可。这样就不需要记住命令了！
+3. 管理员发送私密频道申请面板：
 
-这会发送一条包含"申请体验"和"查询时长"按钮的消息。
+```text
+/setup_private
+```
 
-### 用户操作
+4. 用户点击“申请私密频道”后，机器人会把审核卡片发到 `REVIEW_CHANNEL_ID`。管理员或服务器主点击“同意”后，机器人创建私密频道；点击“拒绝”则不创建。
 
-- **申请体验**：点击"申请体验"按钮，机器人会自动赋予会员身份组
-- **查询时长**：点击"查询时长"按钮，查看剩余体验时间
+5. AI 聊天：
 
-### 可用斜杠命令
+```text
+/ask question:你好
+```
 
-#### 用户命令
-- `/help` - 显示所有可用指令的帮助信息
+也可以私聊机器人，或在服务器频道里 @机器人。
 
-#### 管理员命令
-- `/setup` - 发送体验权限申请面板（需要管理员权限）
-- `/checkall` - 查看所有体验用户的信息（需要管理员权限）
+## 数据
 
-**提示**：在 Discord 中输入 `/` 即可看到所有可用的斜杠命令，并带有自动补全提示！
+机器人使用 SQLite，默认文件为 `discord_bot.db`。
 
-## 注意事项
+保存内容包括：
 
-- 每个用户只能获得一次体验机会
-- 体验时长为 2 小时（可在代码中修改 `EXPERIENCE_DURATION_HOURS`）
-- 体验时间结束后，权限会自动移除
-- 机器人需要"管理身份组"权限才能正常工作
-
-## 数据库
-
-机器人使用 SQLite 数据库 (`vip_experience.db`) 存储用户信息：
-- `user_id`: 用户 ID
-- `start_time`: 体验开始时间
-- `used`: 是否已使用过体验机会（1=已使用，0=未使用）
-
-## 故障排除
-
-1. **机器人无法赋予身份组**：
-   - 确保机器人的身份组在服务器身份组列表中位于要赋予的身份组之上
-   - 确保机器人有"管理身份组"权限
-
-2. **按钮无响应**：
-   - 确保机器人已正确启动
-   - 检查控制台是否有错误信息
-
-3. **权限未自动移除**：
-   - 检查定时任务是否正常运行
-   - 查看控制台日志
-
-# dc_trial
+- 身份组按钮配置
+- 用户领取身份组记录和到期时间
+- 私密频道申请、审核状态和创建出的频道 ID

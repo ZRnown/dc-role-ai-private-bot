@@ -1,1052 +1,656 @@
+import asyncio
+import os
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
-import sqlite3
-import asyncio
-from datetime import datetime, timedelta
-import os
 from dotenv import load_dotenv
+from openai import AsyncOpenAI
 
-# 加载环境变量
+
 load_dotenv()
 
-# 配置
-TOKEN = os.getenv('DISCORD_TOKEN')
-GUILD_ID = int(os.getenv('GUILD_ID', 0))
-VIP_ROLE_ID = int(os.getenv('VIP_ROLE_ID', 0))
-EXPERIENCE_DURATION_HOURS = 0.01  # 体验时长2小时
+DB_PATH = os.getenv("DB_PATH", "discord_bot.db")
+DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
+GUILD_ID = int(os.getenv("GUILD_ID", "0") or "0")
+REVIEW_CHANNEL_ID = int(os.getenv("REVIEW_CHANNEL_ID", "0") or "0")
+PRIVATE_CATEGORY_ID = int(os.getenv("PRIVATE_CATEGORY_ID", "0") or "0")
+ADMIN_ROLE_ID = int(os.getenv("ADMIN_ROLE_ID", "0") or "0")
 
-# 数据库初始化
-def init_db():
-    conn = sqlite3.connect('vip_experience.db')
-    c = conn.cursor()
-    
-    # 体验会员表（保留原有功能）
-    c.execute('''
-        CREATE TABLE IF NOT EXISTS user_experience (
-            user_id INTEGER PRIMARY KEY,
-            start_time TEXT,
-            used INTEGER DEFAULT 0
-        )
-    ''')
-    
-    # 身份组配置表
-    c.execute('''
-        CREATE TABLE IF NOT EXISTS role_configs (
-            role_id INTEGER PRIMARY KEY,
-            role_name TEXT,
-            duration_days INTEGER,
-            created_at TEXT
-        )
-    ''')
-    
-    # 用户身份组记录表
-    c.execute('''
-        CREATE TABLE IF NOT EXISTS user_roles (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER,
-            role_id INTEGER,
-            start_time TEXT,
-            end_time TEXT,
-            duration_days INTEGER,
-            FOREIGN KEY (role_id) REFERENCES role_configs(role_id)
-        )
-    ''')
-    
-    conn.commit()
-    conn.close()
+DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
+DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
+DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+AI_SYSTEM_PROMPT = os.getenv(
+    "AI_SYSTEM_PROMPT",
+    "你是 Discord 服务器里的中文 AI 助手。回答要简洁、友好、直接。",
+)
 
-# 获取用户信息
-def get_user_info(user_id):
-    conn = sqlite3.connect('vip_experience.db')
-    c = conn.cursor()
-    c.execute('SELECT start_time, used FROM user_experience WHERE user_id = ?', (user_id,))
-    result = c.fetchone()
-    conn.close()
-    return result
 
-# 保存用户信息
-def save_user_info(user_id, start_time, used=0):
-    conn = sqlite3.connect('vip_experience.db')
-    c = conn.cursor()
-    c.execute('''
-        INSERT OR REPLACE INTO user_experience (user_id, start_time, used)
-        VALUES (?, ?, ?)
-    ''', (user_id, start_time, used))
-    conn.commit()
-    conn.close()
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
 
-# 更新使用状态
-def mark_as_used(user_id):
-    conn = sqlite3.connect('vip_experience.db')
-    c = conn.cursor()
-    c.execute('UPDATE user_experience SET used = 1 WHERE user_id = ?', (user_id,))
-    conn.commit()
-    conn.close()
 
-# 删除用户记录
-def delete_user_info(user_id):
-    conn = sqlite3.connect('vip_experience.db')
-    c = conn.cursor()
-    c.execute('DELETE FROM user_experience WHERE user_id = ?', (user_id,))
-    conn.commit()
-    conn.close()
+def iso_now() -> str:
+    return now_utc().isoformat()
 
-# ========== 身份组配置相关函数 ==========
 
-# 添加身份组配置
-def add_role_config(role_id, role_name, duration_days):
-    conn = sqlite3.connect('vip_experience.db')
-    c = conn.cursor()
-    c.execute('''
-        INSERT OR REPLACE INTO role_configs (role_id, role_name, duration_days, created_at)
-        VALUES (?, ?, ?, ?)
-    ''', (role_id, role_name, duration_days, datetime.now().isoformat()))
-    conn.commit()
-    conn.close()
-
-# 获取所有身份组配置
-def get_all_role_configs():
-    conn = sqlite3.connect('vip_experience.db')
-    c = conn.cursor()
-    c.execute('SELECT role_id, role_name, duration_days FROM role_configs')
-    results = c.fetchall()
-    conn.close()
-    return results
-
-# 获取身份组配置
-def get_role_config(role_id):
-    conn = sqlite3.connect('vip_experience.db')
-    c = conn.cursor()
-    c.execute('SELECT role_id, role_name, duration_days FROM role_configs WHERE role_id = ?', (role_id,))
-    result = c.fetchone()
-    conn.close()
-    return result
-
-# 删除身份组配置
-def delete_role_config(role_id):
-    conn = sqlite3.connect('vip_experience.db')
-    c = conn.cursor()
-    c.execute('DELETE FROM role_configs WHERE role_id = ?', (role_id,))
-    conn.commit()
-    conn.close()
-
-# ========== 用户身份组记录相关函数 ==========
-
-# 添加用户身份组记录
-def add_user_role(user_id, role_id, duration_days):
-    start_time = datetime.now()
-    end_time = start_time + timedelta(days=duration_days)
-    conn = sqlite3.connect('vip_experience.db')
-    c = conn.cursor()
-    c.execute('''
-        INSERT INTO user_roles (user_id, role_id, start_time, end_time, duration_days)
-        VALUES (?, ?, ?, ?, ?)
-    ''', (user_id, role_id, start_time.isoformat(), end_time.isoformat(), duration_days))
-    conn.commit()
-    conn.close()
-    return end_time
-
-# 获取用户的所有身份组记录
-def get_user_roles(user_id):
-    conn = sqlite3.connect('vip_experience.db')
-    c = conn.cursor()
-    c.execute('''
-        SELECT ur.id, ur.role_id, ur.start_time, ur.end_time, ur.duration_days, rc.role_name
-        FROM user_roles ur
-        LEFT JOIN role_configs rc ON ur.role_id = rc.role_id
-        WHERE ur.user_id = ?
-        ORDER BY ur.end_time DESC
-    ''', (user_id,))
-    results = c.fetchall()
-    conn.close()
-    return results
-
-# 获取所有未过期的用户身份组记录
-def get_all_active_user_roles():
-    conn = sqlite3.connect('vip_experience.db')
-    c = conn.cursor()
-    now = datetime.now().isoformat()
-    c.execute('''
-        SELECT ur.id, ur.user_id, ur.role_id, ur.start_time, ur.end_time, ur.duration_days, rc.role_name
-        FROM user_roles ur
-        LEFT JOIN role_configs rc ON ur.role_id = rc.role_id
-        WHERE ur.end_time > ?
-        ORDER BY ur.end_time ASC
-    ''', (now,))
-    results = c.fetchall()
-    conn.close()
-    return results
-
-# 删除用户身份组记录
-def delete_user_role(record_id):
-    conn = sqlite3.connect('vip_experience.db')
-    c = conn.cursor()
-    c.execute('DELETE FROM user_roles WHERE id = ?', (record_id,))
-    conn.commit()
-    conn.close()
-
-# 计算剩余时间
-def get_remaining_time(start_time_str):
-    if not start_time_str:
+def parse_dt(value: Optional[str]) -> Optional[datetime]:
+    if not value:
         return None
-    start_time = datetime.fromisoformat(start_time_str)
-    end_time = start_time + timedelta(hours=EXPERIENCE_DURATION_HOURS)
-    now = datetime.now()
-    if now >= end_time:
-        return None  # 已过期
-    remaining = end_time - now
-    return remaining
+    return datetime.fromisoformat(value)
 
-# 创建机器人
+
+def connect_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db() -> None:
+    with connect_db() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS role_configs (
+                role_id INTEGER PRIMARY KEY,
+                role_name TEXT NOT NULL,
+                duration_days INTEGER,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS role_claims (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                role_id INTEGER NOT NULL,
+                claimed_at TEXT NOT NULL,
+                expires_at TEXT,
+                UNIQUE(user_id, role_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS private_channel_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                guild_id INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                reason TEXT,
+                channel_id INTEGER,
+                created_at TEXT NOT NULL,
+                reviewed_at TEXT,
+                reviewer_id INTEGER,
+                review_note TEXT
+            );
+            """
+        )
+
+
+@dataclass
+class RoleConfig:
+    role_id: int
+    role_name: str
+    duration_days: Optional[int]
+
+
+def upsert_role_config(role: discord.Role, duration_days: Optional[int]) -> None:
+    with connect_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO role_configs (role_id, role_name, duration_days, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(role_id) DO UPDATE SET
+                role_name = excluded.role_name,
+                duration_days = excluded.duration_days,
+                updated_at = excluded.updated_at
+            """,
+            (role.id, role.name, duration_days, iso_now(), iso_now()),
+        )
+
+
+def delete_role_config(role_id: int) -> None:
+    with connect_db() as conn:
+        conn.execute("DELETE FROM role_configs WHERE role_id = ?", (role_id,))
+
+
+def list_role_configs() -> list[RoleConfig]:
+    with connect_db() as conn:
+        rows = conn.execute(
+            "SELECT role_id, role_name, duration_days FROM role_configs ORDER BY rowid"
+        ).fetchall()
+    return [RoleConfig(row["role_id"], row["role_name"], row["duration_days"]) for row in rows]
+
+
+def get_role_config(role_id: int) -> Optional[RoleConfig]:
+    with connect_db() as conn:
+        row = conn.execute(
+            "SELECT role_id, role_name, duration_days FROM role_configs WHERE role_id = ?",
+            (role_id,),
+        ).fetchone()
+    if not row:
+        return None
+    return RoleConfig(row["role_id"], row["role_name"], row["duration_days"])
+
+
+def record_role_claim(user_id: int, role_id: int, duration_days: Optional[int]) -> Optional[datetime]:
+    expires_at = None
+    if duration_days is not None:
+        expires_at = now_utc() + timedelta(days=duration_days)
+
+    with connect_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO role_claims (user_id, role_id, claimed_at, expires_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id, role_id) DO UPDATE SET
+                claimed_at = excluded.claimed_at,
+                expires_at = excluded.expires_at
+            """,
+            (user_id, role_id, iso_now(), expires_at.isoformat() if expires_at else None),
+        )
+    return expires_at
+
+
+def remove_role_claim(user_id: int, role_id: int) -> None:
+    with connect_db() as conn:
+        conn.execute("DELETE FROM role_claims WHERE user_id = ? AND role_id = ?", (user_id, role_id))
+
+
+def list_expired_claims() -> list[sqlite3.Row]:
+    with connect_db() as conn:
+        return conn.execute(
+            """
+            SELECT user_id, role_id, expires_at
+            FROM role_claims
+            WHERE expires_at IS NOT NULL AND expires_at <= ?
+            """,
+            (iso_now(),),
+        ).fetchall()
+
+
+def create_private_request(user_id: int, guild_id: int, reason: Optional[str]) -> int:
+    with connect_db() as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO private_channel_requests (user_id, guild_id, reason, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (user_id, guild_id, reason, iso_now()),
+        )
+        return int(cursor.lastrowid)
+
+
+def get_private_request(request_id: int) -> Optional[sqlite3.Row]:
+    with connect_db() as conn:
+        return conn.execute(
+            "SELECT * FROM private_channel_requests WHERE id = ?",
+            (request_id,),
+        ).fetchone()
+
+
+def latest_pending_private_request(user_id: int, guild_id: int) -> Optional[sqlite3.Row]:
+    with connect_db() as conn:
+        return conn.execute(
+            """
+            SELECT * FROM private_channel_requests
+            WHERE user_id = ? AND guild_id = ? AND status = 'pending'
+            ORDER BY created_at DESC
+            LIMIT 1
+            """,
+            (user_id, guild_id),
+        ).fetchone()
+
+
+def list_pending_private_request_ids() -> list[int]:
+    with connect_db() as conn:
+        rows = conn.execute(
+            "SELECT id FROM private_channel_requests WHERE status = 'pending'"
+        ).fetchall()
+    return [int(row["id"]) for row in rows]
+
+
+def mark_private_request(
+    request_id: int,
+    status: str,
+    reviewer_id: int,
+    channel_id: Optional[int] = None,
+    note: Optional[str] = None,
+) -> None:
+    with connect_db() as conn:
+        conn.execute(
+            """
+            UPDATE private_channel_requests
+            SET status = ?, reviewer_id = ?, channel_id = ?, review_note = ?, reviewed_at = ?
+            WHERE id = ?
+            """,
+            (status, reviewer_id, channel_id, note, iso_now(), request_id),
+        )
+
+
 intents = discord.Intents.default()
 intents.message_content = True
-intents.members = True  # 必须开启，机器人才能在后台看到所有成员
-bot = commands.Bot(command_prefix='!', intents=intents)
+intents.members = True
+bot = commands.Bot(command_prefix="!", intents=intents)
+ai_client = AsyncOpenAI(api_key=DEEPSEEK_API_KEY or "missing", base_url=DEEPSEEK_BASE_URL)
 
-# 错误处理：权限不足
-@bot.tree.error
-async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
-    try:
-        if isinstance(error, app_commands.MissingPermissions):
-            if not interaction.response.is_done():
-                await interaction.response.send_message('❌ 您没有权限使用此命令！', ephemeral=True)
-            else:
-                await interaction.followup.send('❌ 您没有权限使用此命令！', ephemeral=True)
+
+def is_reviewer(member: discord.Member) -> bool:
+    if member.guild.owner_id == member.id:
+        return True
+    if member.guild_permissions.administrator:
+        return True
+    return bool(ADMIN_ROLE_ID and any(role.id == ADMIN_ROLE_ID for role in member.roles))
+
+
+async def send_interaction_error(interaction: discord.Interaction, message: str) -> None:
+    if interaction.response.is_done():
+        await interaction.followup.send(message, ephemeral=True)
+    else:
+        await interaction.response.send_message(message, ephemeral=True)
+
+
+class RoleClaimButton(discord.ui.Button):
+    def __init__(self, config: RoleConfig):
+        label = config.role_name
+        if config.duration_days is None:
+            label = f"{config.role_name}（不限时）"
         else:
-            # 检查交互是否已经响应
-            if not interaction.response.is_done():
-                await interaction.response.send_message(f'❌ 发生错误：{str(error)}', ephemeral=True)
-            else:
-                # 如果已经响应过，使用 followup
-                await interaction.followup.send(f'❌ 发生错误：{str(error)}', ephemeral=True)
-    except discord.errors.NotFound:
-        # 交互已过期，无法响应
-        print(f'⚠️ 交互已过期，无法发送错误消息：{str(error)}')
-    except Exception as e:
-        print(f'❌ 错误处理时发生异常：{str(e)}')
-        import traceback
-        traceback.print_exc()
-
-# 翻页视图
-class PaginatedView(discord.ui.View):
-    def __init__(self, pages, initial_page=0):
-        super().__init__(timeout=300)  # 5分钟超时
-        self.pages = pages
-        self.current_page = initial_page
-        self.max_page = len(pages) - 1
-        self.update_buttons()
-    
-    def update_buttons(self):
-        # 清除所有按钮
-        self.clear_items()
-        
-        # 上一页按钮
-        prev_button = discord.ui.Button(
-            label='上一页',
+            label = f"{config.role_name}（{config.duration_days}天）"
+        super().__init__(
+            label=label[:80],
             style=discord.ButtonStyle.primary,
-            emoji='◀️',
-            disabled=self.current_page == 0
+            custom_id=f"claim_role:{config.role_id}",
         )
-        prev_button.callback = self.previous_page
-        self.add_item(prev_button)
-        
-        # 页码显示
-        page_button = discord.ui.Button(
-            label=f'{self.current_page + 1}/{self.max_page + 1}',
-            style=discord.ButtonStyle.secondary,
-            disabled=True
-        )
-        self.add_item(page_button)
-        
-        # 下一页按钮
-        next_button = discord.ui.Button(
-            label='下一页',
-            style=discord.ButtonStyle.primary,
-            emoji='▶️',
-            disabled=self.current_page >= self.max_page
-        )
-        next_button.callback = self.next_page
-        self.add_item(next_button)
-    
-    async def previous_page(self, interaction: discord.Interaction):
-        if self.current_page > 0:
-            self.current_page -= 1
-            self.update_buttons()
-            await interaction.response.edit_message(embed=self.pages[self.current_page], view=self)
-    
-    async def next_page(self, interaction: discord.Interaction):
-        if self.current_page < self.max_page:
-            self.current_page += 1
-            self.update_buttons()
-            await interaction.response.edit_message(embed=self.pages[self.current_page], view=self)
+        self.role_id = config.role_id
 
-# 按钮视图
-class ExperienceView(discord.ui.View):
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            await send_interaction_error(interaction, "这个按钮只能在服务器里使用。")
+            return
+
+        config = get_role_config(self.role_id)
+        role = interaction.guild.get_role(self.role_id)
+        if not config or not role:
+            await send_interaction_error(interaction, "这个身份组配置已失效，请联系管理员重新发布面板。")
+            return
+
+        try:
+            await interaction.user.add_roles(role, reason="用户点击按钮领取身份组")
+        except discord.Forbidden:
+            await send_interaction_error(interaction, "机器人没有权限发放这个身份组，请把机器人身份组移动到目标身份组上方。")
+            return
+
+        expires_at = record_role_claim(interaction.user.id, role.id, config.duration_days)
+        if expires_at:
+            expire_text = expires_at.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+            await interaction.response.send_message(
+                f"已领取 {role.mention}，到期时间：{expire_text}",
+                ephemeral=True,
+            )
+        else:
+            await interaction.response.send_message(
+                f"已领取 {role.mention}，该身份组不限时。",
+                ephemeral=True,
+            )
+
+
+class RoleClaimView(discord.ui.View):
+    def __init__(self, configs: list[RoleConfig]):
+        super().__init__(timeout=None)
+        for config in configs[:25]:
+            self.add_item(RoleClaimButton(config))
+
+
+class PrivateRequestButton(discord.ui.Button):
+    def __init__(self):
+        super().__init__(
+            label="申请私密频道",
+            style=discord.ButtonStyle.success,
+            custom_id="private_channel:request",
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild:
+            await send_interaction_error(interaction, "这个按钮只能在服务器里使用。")
+            return
+
+        existing = latest_pending_private_request(interaction.user.id, interaction.guild.id)
+        if existing:
+            await send_interaction_error(interaction, f"你已经有一个待审核申请：#{existing['id']}。")
+            return
+
+        request_id = create_private_request(interaction.user.id, interaction.guild.id, None)
+        await interaction.response.send_message(
+            f"已提交私密频道申请 #{request_id}，请等待管理员审核。",
+            ephemeral=True,
+        )
+        await notify_reviewers(interaction.guild, interaction.user, request_id)
+
+
+class PrivateRequestView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
-    
-    @discord.ui.button(label='申请体验', style=discord.ButtonStyle.primary, emoji='✨')
-    async def apply_experience(self, interaction: discord.Interaction, button: discord.ui.Button):
-        user_id = interaction.user.id
-        user_info = get_user_info(user_id)
-        
-        # 检查是否已经使用过
-        if user_info and user_info[1] == 1:
-            await interaction.response.send_message(
-                '❌ 您已经使用过体验机会了，每个会员只能获得一次体验机会！',
-                ephemeral=True
-            )
+        self.add_item(PrivateRequestButton())
+
+
+class ReviewButton(discord.ui.Button):
+    def __init__(self, request_id: int, approve: bool):
+        super().__init__(
+            label="同意" if approve else "拒绝",
+            style=discord.ButtonStyle.success if approve else discord.ButtonStyle.danger,
+            custom_id=f"private_channel:{'approve' if approve else 'reject'}:{request_id}",
+        )
+        self.request_id = request_id
+        self.approve = approve
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            await send_interaction_error(interaction, "审核只能在服务器里操作。")
             return
-        
-        # 检查是否正在体验中
-        if user_info and user_info[0]:
-            remaining = get_remaining_time(user_info[0])
-            if remaining:
-                total_seconds = int(remaining.total_seconds())
-                hours = total_seconds // 3600
-                minutes = (total_seconds % 3600) // 60
-                await interaction.response.send_message(
-                    f'⚠️ 您正在体验中，剩余时间：{hours}小时{minutes}分钟',
-                    ephemeral=True
-                )
-                return
-        
-        # 赋予身份组
-        guild = interaction.guild
-        role = guild.get_role(VIP_ROLE_ID)
-        if not role:
-            await interaction.response.send_message(
-                '❌ 错误：找不到会员身份组，请检查配置！',
-                ephemeral=True
-            )
+
+        if not is_reviewer(interaction.user):
+            await send_interaction_error(interaction, "你没有审核权限。")
             return
-        
-        try:
-            await interaction.user.add_roles(role)
-            start_time = datetime.now().isoformat()
-            save_user_info(user_id, start_time, used=1)
-            
-            await interaction.response.send_message(
-                f'✅ 体验权限已激活！\n'
-                f'⏰ 体验时长：{EXPERIENCE_DURATION_HOURS}小时\n'
-                f'📅 到期时间：{(datetime.now() + timedelta(hours=EXPERIENCE_DURATION_HOURS)).strftime("%Y-%m-%d %H:%M:%S")}\n'
-                f'⚠️ 时间结束后，权限将自动移除',
-                ephemeral=True
-            )
-        except discord.Forbidden:
-            await interaction.response.send_message(
-                '❌ 错误：机器人没有权限赋予身份组！',
-                ephemeral=True
-            )
-        except Exception as e:
-            await interaction.response.send_message(
-                f'❌ 发生错误：{str(e)}',
-                ephemeral=True
-            )
-    
-    @discord.ui.button(label='查询时长', style=discord.ButtonStyle.secondary, emoji='⏰')
-    async def check_time(self, interaction: discord.Interaction, button: discord.ui.Button):
-        user_id = interaction.user.id
-        user_info = get_user_info(user_id)
-        
-        if not user_info or not user_info[0]:
-            await interaction.response.send_message(
-                '❌ 您还没有申请体验权限！',
-                ephemeral=True
-            )
+
+        request = get_private_request(self.request_id)
+        if not request or request["status"] != "pending":
+            await send_interaction_error(interaction, "这个申请不存在或已经被处理。")
             return
-        
-        remaining = get_remaining_time(user_info[0])
-        if not remaining:
-            # 如果已过期，立即移除身份组
-            guild = interaction.guild
-            role = guild.get_role(VIP_ROLE_ID)
-            if not role:
-                await interaction.response.send_message(
-                    '⏰ 您的体验时间已结束！但找不到会员身份组，请通知管理员。',
-                    ephemeral=True
-                )
-                return
-            
-            member = guild.get_member(user_id)
-            if not member:
-                await interaction.response.send_message(
-                    '⏰ 您的体验时间已结束！',
-                    ephemeral=True
-                )
-                return
-            
-            if role not in member.roles:
-                # 用户已经没有身份组了
-                await interaction.response.send_message(
-                    '⏰ 您的体验时间已结束！身份组已被移除。',
-                    ephemeral=True
-                )
-                return
-            
-            # 用户还有身份组，需要移除
+
+        requester = interaction.guild.get_member(request["user_id"])
+        if not requester:
             try:
-                await member.remove_roles(role)
-                print(f'✅ [查询时长] 已移除用户 {member.name} ({user_id}) 的体验权限')
-                await interaction.response.send_message(
-                    '⏰ 您的体验时间已结束！身份组已自动移除。',
-                    ephemeral=True
-                )
-            except discord.Forbidden:
-                print(f'❌ [查询时长] 权限不足：无法移除用户 {member.name} ({user_id}) 的身份组')
-                print(f'   提示：确保机器人的身份组在服务器身份组列表中位于会员身份组之上')
-                await interaction.response.send_message(
-                    '⏰ 您的体验时间已结束！\n'
-                    '❌ 但移除身份组时权限不足，请通知管理员检查机器人权限。',
-                    ephemeral=True
-                )
-            except Exception as e:
-                print(f'❌ [查询时长] 移除用户 {member.name} ({user_id}) 权限时出错：{str(e)}')
-                import traceback
-                traceback.print_exc()
-                await interaction.response.send_message(
-                    f'⏰ 您的体验时间已结束！\n'
-                    f'❌ 但移除身份组时出错：{str(e)}\n'
-                    f'请通知管理员。',
-                    ephemeral=True
-                )
-        else:
-            total_seconds = int(remaining.total_seconds())
-            hours = total_seconds // 3600
-            minutes = (total_seconds % 3600) // 60
-            seconds = total_seconds % 60
-            start_time = datetime.fromisoformat(user_info[0])
-            end_time = start_time + timedelta(hours=EXPERIENCE_DURATION_HOURS)
-            
-            await interaction.response.send_message(
-                f'⏰ **剩余体验时间**\n'
-                f'📅 开始时间：{start_time.strftime("%Y-%m-%d %H:%M:%S")}\n'
-                f'📅 到期时间：{end_time.strftime("%Y-%m-%d %H:%M:%S")}\n'
-                f'⏳ 剩余时长：{hours}小时{minutes}分钟{seconds}秒',
-                ephemeral=True
+                requester = await interaction.guild.fetch_member(request["user_id"])
+            except discord.NotFound:
+                requester = None
+
+        if not self.approve:
+            mark_private_request(self.request_id, "rejected", interaction.user.id)
+            await interaction.response.edit_message(
+                content=f"申请 #{self.request_id} 已被 {interaction.user.mention} 拒绝。",
+                embed=None,
+                view=None,
+            )
+            if requester:
+                await requester.send(f"你的私密频道申请 #{self.request_id} 已被拒绝。")
+            return
+
+        if requester is None:
+            await send_interaction_error(interaction, "申请人已不在服务器，无法创建频道。")
+            return
+
+        try:
+            channel = await create_private_channel(interaction.guild, requester, self.request_id)
+        except discord.Forbidden:
+            await send_interaction_error(interaction, "机器人没有创建或管理频道权限。")
+            return
+
+        mark_private_request(self.request_id, "approved", interaction.user.id, channel.id)
+        await interaction.response.edit_message(
+            content=f"申请 #{self.request_id} 已同意，频道已创建：{channel.mention}",
+            embed=None,
+            view=None,
+        )
+        await channel.send(f"{requester.mention} 你的私密频道已开通。")
+
+
+class ReviewView(discord.ui.View):
+    def __init__(self, request_id: int):
+        super().__init__(timeout=None)
+        self.add_item(ReviewButton(request_id, True))
+        self.add_item(ReviewButton(request_id, False))
+
+
+async def create_private_channel(
+    guild: discord.Guild,
+    requester: discord.Member,
+    request_id: int,
+) -> discord.TextChannel:
+    overwrites: dict[discord.abc.Snowflake, discord.PermissionOverwrite] = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=False),
+        requester: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True),
+        guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True),
+    }
+
+    for role in guild.roles:
+        if role.permissions.administrator:
+            overwrites[role] = discord.PermissionOverwrite(
+                view_channel=True,
+                send_messages=True,
+                read_message_history=True,
             )
 
-# 移除单个用户的过期权限
-async def remove_expired_role(user_id, guild, role):
-    """移除单个用户的过期权限"""
-    try:
-        member = guild.get_member(user_id)
-        if not member:
-            print(f'用户 {user_id} 不在服务器中')
-            return False
-        
-        if role not in member.roles:
-            print(f'用户 {member.name} ({user_id}) 没有该身份组')
-            return False
-        
-        await member.remove_roles(role)
-        print(f'✅ 已移除用户 {member.name} ({user_id}) 的体验权限')
-        return True
-    except discord.Forbidden as e:
-        print(f'❌ 权限不足：无法移除用户 {user_id} 的身份组 - {str(e)}')
-        print(f'   提示：确保机器人的身份组在服务器身份组列表中位于会员身份组之上')
-        return False
-    except discord.HTTPException as e:
-        print(f'❌ HTTP错误：移除用户 {user_id} 权限时出错 - {str(e)}')
-        return False
-    except Exception as e:
-        print(f'❌ 未知错误：移除用户 {user_id} 权限时出错 - {str(e)}')
-        import traceback
-        traceback.print_exc()
-        return False
+    category = guild.get_channel(PRIVATE_CATEGORY_ID) if PRIVATE_CATEGORY_ID else None
+    safe_name = requester.display_name.lower().replace(" ", "-")[:32]
+    return await guild.create_text_channel(
+        name=f"private-{safe_name}-{request_id}",
+        overwrites=overwrites,
+        category=category if isinstance(category, discord.CategoryChannel) else None,
+        reason=f"私密频道申请 #{request_id} 已审核通过",
+    )
 
-# 定时任务：检查并移除过期权限
-@tasks.loop(minutes=1)
-async def check_expired_roles():
-    try:
-        guild = bot.get_guild(GUILD_ID)
-        if not guild:
-            return
-        
-        # 检查体验会员（原有功能）
-        if VIP_ROLE_ID:
-            role = guild.get_role(VIP_ROLE_ID)
-            if role:
-                conn = sqlite3.connect('vip_experience.db')
-                c = conn.cursor()
-                c.execute('SELECT user_id, start_time FROM user_experience WHERE used = 1')
-                users = c.fetchall()
-                conn.close()
-                
-                for user_id, start_time_str in users:
-                    if not start_time_str:
-                        continue
-                    
-                    remaining = get_remaining_time(start_time_str)
-                    if remaining is None:  # 已过期
-                        # 先从缓存获取
-                        member = guild.get_member(user_id)
-                        if member is None:
-                            try:
-                                # 如果缓存里没有，尝试从API获取（兜底方案）
-                                member = await guild.fetch_member(user_id)
-                            except discord.NotFound:
-                                print(f'⚠️ 用户 {user_id} 已离开服务器，跳过移除')
-                                continue
-                            except Exception as e:
-                                print(f'❌ 获取用户 {user_id} 失败: {e}')
-                                continue
-                        
-                        # 此时 member 一定不为 None
-                        if role in member.roles:
-                            try:
-                                await member.remove_roles(role)
-                                print(f'✅ [定时任务] 已移除用户 {member.name} ({user_id}) 的体验权限')
-                            except discord.Forbidden:
-                                print(f'❌ [定时任务] 权限不足：无法移除用户 {member.name} ({user_id}) 的身份组')
-                            except Exception as e:
-                                print(f'❌ [定时任务] 移除用户 {member.name} ({user_id}) 权限时出错：{str(e)}')
-        
-        # 检查手动赋予的身份组
-        active_roles = get_all_active_user_roles()
-        now = datetime.now()
-        
-        for record in active_roles:
-            record_id, user_id, role_id, start_time_str, end_time_str, duration_days, role_name = record
-            end_time = datetime.fromisoformat(end_time_str)
-            
-            if now >= end_time:  # 已过期
-                try:
-                    role_obj = guild.get_role(role_id)
-                    if not role_obj:
-                        # 身份组不存在，删除记录
-                        delete_user_role(record_id)
-                        print(f'身份组 {role_id} 不存在，已删除记录（记录ID: {record_id}）')
-                        continue
-                    
-                    # 先从缓存获取
-                    member = guild.get_member(user_id)
-                    if member is None:
-                        try:
-                            # 如果缓存里没有，尝试从API获取（兜底方案）
-                            member = await guild.fetch_member(user_id)
-                        except discord.NotFound:
-                            # 用户已离开服务器，删除记录
-                            delete_user_role(record_id)
-                            print(f'用户 {user_id} 已离开服务器，已删除记录（记录ID: {record_id}）')
-                            continue
-                        except Exception as e:
-                            print(f'❌ 获取用户 {user_id} 失败: {e}')
-                            continue
-                    
-                    # 此时 member 一定不为 None
-                    if role_obj in member.roles:
-                        try:
-                            await member.remove_roles(role_obj)
-                            delete_user_role(record_id)
-                            print(f'✅ [定时任务] 已移除用户 {member.name} ({user_id}) 的身份组 {role_name or role_id}（记录ID: {record_id}）')
-                        except discord.Forbidden:
-                            print(f'❌ [定时任务] 权限不足：无法移除用户 {member.name} ({user_id}) 的身份组 {role_id}')
-                        except Exception as e:
-                            print(f'❌ [定时任务] 移除用户 {member.name} ({user_id}) 身份组 {role_id} 时出错：{str(e)}')
-                    else:
-                        # 用户没有身份组，删除记录
-                        delete_user_role(record_id)
-                        print(f'用户 {member.name} ({user_id}) 没有身份组 {role_id}，已删除记录（记录ID: {record_id}）')
-                except Exception as e:
-                    print(f'❌ 处理用户 {user_id} 身份组 {role_id} 时出错：{str(e)}')
-                    import traceback
-                    traceback.print_exc()
-    except Exception as e:
-        print(f'检查过期权限时出错：{str(e)}')
+
+async def notify_reviewers(guild: discord.Guild, user: discord.abc.User, request_id: int) -> None:
+    channel = guild.get_channel(REVIEW_CHANNEL_ID) if REVIEW_CHANNEL_ID else None
+    if channel is None:
+        channel = guild.system_channel
+    if channel is None or not isinstance(channel, discord.abc.Messageable):
+        try:
+            owner = guild.owner or await guild.fetch_member(guild.owner_id)
+            await owner.send(f"{user.mention} 提交了私密频道申请 #{request_id}，但服务器没有可用审核频道。")
+        except Exception:
+            pass
+        return
+
+    mention = ""
+    if ADMIN_ROLE_ID:
+        role = guild.get_role(ADMIN_ROLE_ID)
+        mention = role.mention if role else ""
+    owner_mention = f"<@{guild.owner_id}>" if guild.owner_id else ""
+    embed = discord.Embed(
+        title="私密频道申请",
+        description=f"申请人：{user.mention}\n申请编号：#{request_id}",
+        color=discord.Color.blurple(),
+        timestamp=now_utc(),
+    )
+    await channel.send(
+        content=" ".join(part for part in [mention, owner_mention] if part),
+        embed=embed,
+        view=ReviewView(request_id),
+        allowed_mentions=discord.AllowedMentions(roles=True, users=True),
+    )
+
+
+async def ask_ai(prompt: str, user_name: str) -> str:
+    if not DEEPSEEK_API_KEY:
+        return "还没有配置 DEEPSEEK_API_KEY，暂时不能聊天。"
+
+    response = await ai_client.chat.completions.create(
+        model=DEEPSEEK_MODEL,
+        messages=[
+            {"role": "system", "content": AI_SYSTEM_PROMPT},
+            {"role": "user", "content": f"{user_name}: {prompt}"},
+        ],
+        temperature=0.7,
+        max_tokens=900,
+    )
+    content = response.choices[0].message.content
+    return content or "我没有生成有效回复。"
+
+
+async def send_long_message(target: discord.abc.Messageable, content: str) -> None:
+    chunks = [content[i : i + 1900] for i in range(0, len(content), 1900)] or ["（空回复）"]
+    for chunk in chunks:
+        await target.send(chunk)
+
 
 @bot.event
-async def on_ready():
-    print(f'{bot.user} 已上线！')
+async def on_ready() -> None:
     init_db()
-    check_expired_roles.start()
-    print('定时任务已启动')
-    
-    # 同步斜杠命令
-    try:
-        # 如果有配置 GUILD_ID，先同步到特定服务器（更快）
-        if GUILD_ID:
-            guild = discord.Object(id=GUILD_ID)
-            bot.tree.copy_global_to(guild=guild)
-            synced = await bot.tree.sync(guild=guild)
-            print(f'已同步 {len(synced)} 个斜杠命令到服务器 {GUILD_ID}')
-            for cmd in synced:
-                print(f'  - /{cmd.name}: {cmd.description}')
-        else:
-            # 全局同步（可能需要几分钟才能生效）
-            synced = await bot.tree.sync()
-            print(f'已同步 {len(synced)} 个斜杠命令（全局）')
-            print('注意：全局同步可能需要几分钟才能在所有服务器中生效')
-            for cmd in synced:
-                print(f'  - /{cmd.name}: {cmd.description}')
-    except Exception as e:
-        print(f'同步斜杠命令时出错：{e}')
-        import traceback
-        traceback.print_exc()
-
-@bot.tree.command(name='setup', description='发送体验权限申请面板（仅管理员可用）')
-@app_commands.checks.has_permissions(administrator=True)
-async def setup_experience(interaction: discord.Interaction):
-    """发送体验权限申请消息（仅管理员可用）"""
-    embed = discord.Embed(
-        title='✨ 体验权限申请 ✨',
-        description='点击下方按钮申请体验权限。',
-        color=discord.Color.gold()
-    )
-    
-    embed.add_field(
-        name='⚠️ 注意事项',
-        value=(
-            '➡️ 每个会员可以获得一次体验机会\n'
-            '➡️ 体验会员可以体验部分频道\n'
-            '➡️ 体验时间结束后，权限将自动移除\n'
-            '➡️ 点击「查询时长」按钮可查看剩余会员时间'
-        ),
-        inline=False
-    )
-    
-    # 计算体验时长显示
-    if EXPERIENCE_DURATION_HOURS < 1:
-        duration_minutes = int(EXPERIENCE_DURATION_HOURS * 60)
-        duration_display = f'{duration_minutes}分钟'
+    bot.add_view(PrivateRequestView())
+    configs = list_role_configs()
+    if configs:
+        bot.add_view(RoleClaimView(configs))
+    for request_id in list_pending_private_request_ids():
+        bot.add_view(ReviewView(request_id))
+    if GUILD_ID:
+        guild = discord.Object(id=GUILD_ID)
+        bot.tree.copy_global_to(guild=guild)
+        await bot.tree.sync(guild=guild)
     else:
-        duration_display = f'{EXPERIENCE_DURATION_HOURS}小时'
-    
-    embed.add_field(
-        name='⏰ 体验时长',
-        value=duration_display,
-        inline=False
-    )
-    
-    view = ExperienceView()
-    try:
-        await interaction.response.send_message(embed=embed, view=view)
-    except discord.errors.NotFound:
-        # 交互已过期
-        print('⚠️ setup 命令：交互已过期，无法发送消息')
-    except Exception as e:
-        print(f'❌ setup 命令出错：{str(e)}')
-        import traceback
-        traceback.print_exc()
+        await bot.tree.sync()
+    if not expire_role_claims.is_running():
+        expire_role_claims.start()
+    print(f"Logged in as {bot.user} ({bot.user.id if bot.user else 'unknown'})")
 
-@bot.tree.command(name='checkall', description='查看所有体验用户信息（仅管理员可用）')
-@app_commands.checks.has_permissions(administrator=True)
-async def check_all_users(interaction: discord.Interaction):
-    """查看所有体验用户信息（仅管理员可用）"""
-    await interaction.response.defer(ephemeral=True)
-    
-    conn = sqlite3.connect('vip_experience.db')
-    c = conn.cursor()
-    c.execute('SELECT user_id, start_time, used FROM user_experience WHERE used = 1')
-    users = c.fetchall()
-    conn.close()
-    
-    if not users:
-        await interaction.followup.send('📋 当前没有体验用户', ephemeral=True)
+
+@bot.event
+async def on_message(message: discord.Message) -> None:
+    if message.author.bot:
         return
-    
-    guild = interaction.guild
-    
-    # 每页显示20个用户（Discord embed最多25个字段，留一些余量）
-    items_per_page = 20
-    total_pages = (len(users) + items_per_page - 1) // items_per_page
-    
-    # 生成所有页面
-    pages = []
-    for page_num in range(total_pages):
-        start_idx = page_num * items_per_page
-        end_idx = min(start_idx + items_per_page, len(users))
-        
-        embed = discord.Embed(
-            title='📋 体验用户列表',
-            description=f'共 {len(users)} 个体验用户',
-            color=discord.Color.blue()
-        )
-        
-        for user_id, start_time_str, used in users[start_idx:end_idx]:
-            member = guild.get_member(user_id)
-            if member:
-                username = member.display_name
-            else:
-                username = f'用户ID: {user_id} (不在服务器或不在缓存中)'
-            
-            if start_time_str:
-                remaining = get_remaining_time(start_time_str)
-                if remaining:
-                    total_seconds = int(remaining.total_seconds())
-                    hours = total_seconds // 3600
-                    minutes = (total_seconds % 3600) // 60
-                    status = f'⏳ 剩余 {hours}小时{minutes}分钟'
-                else:
-                    status = '⏰ 已过期'
-            else:
-                status = '❌ 无开始时间'
-            
-            embed.add_field(
-                name=username,
-                value=f'开始时间: {start_time_str or "无"}\n状态: {status}',
-                inline=False
-            )
-        
-        embed.set_footer(text=f'第 {page_num + 1} 页，共 {total_pages} 页')
-        pages.append(embed)
-    
-    # 发送第一页
-    if total_pages > 1:
-        view = PaginatedView(pages, initial_page=0)
-        await interaction.followup.send(embed=pages[0], view=view, ephemeral=True)
-    else:
-        await interaction.followup.send(embed=pages[0], ephemeral=True)
 
-@bot.tree.command(name='checkexpired', description='立即检查并移除所有过期的体验权限（仅管理员可用）')
-@app_commands.checks.has_permissions(administrator=True)
-async def check_expired_now(interaction: discord.Interaction):
-    """立即检查并移除所有过期的体验权限（仅管理员可用）"""
-    await interaction.response.defer(ephemeral=True)
-    
-    guild = interaction.guild
+    should_reply = isinstance(message.channel, discord.DMChannel)
+    if bot.user and bot.user.mentioned_in(message):
+        should_reply = True
+
+    await bot.process_commands(message)
+    if not should_reply:
+        return
+
+    prompt = message.content
+    if bot.user:
+        prompt = prompt.replace(bot.user.mention, "").strip()
+    if not prompt:
+        prompt = "你好"
+
+    async with message.channel.typing():
+        try:
+            reply = await ask_ai(prompt, message.author.display_name)
+        except Exception as exc:
+            reply = f"AI 接口调用失败：{exc}"
+    await send_long_message(message.channel, reply)
+
+
+@tasks.loop(minutes=1)
+async def expire_role_claims() -> None:
+    if not GUILD_ID:
+        return
+    guild = bot.get_guild(GUILD_ID)
     if not guild:
-        await interaction.followup.send('❌ 无法获取服务器信息', ephemeral=True)
         return
-    
-    role = guild.get_role(VIP_ROLE_ID)
-    if not role:
-        await interaction.followup.send('❌ 找不到会员身份组，请检查配置！', ephemeral=True)
-        return
-    
-    conn = sqlite3.connect('vip_experience.db')
-    c = conn.cursor()
-    c.execute('SELECT user_id, start_time FROM user_experience WHERE used = 1')
-    users = c.fetchall()
-    conn.close()
-    
-    removed_count = 0
-    expired_count = 0
-    checked_count = 0
-    already_removed_count = 0
-    
-    for user_id, start_time_str in users:
-        if not start_time_str:
+
+    for claim in list_expired_claims():
+        member = guild.get_member(claim["user_id"])
+        role = guild.get_role(claim["role_id"])
+        if not role:
+            remove_role_claim(claim["user_id"], claim["role_id"])
             continue
-        
-        checked_count += 1
-        remaining = get_remaining_time(start_time_str)
-        if remaining is None:  # 已过期
-            expired_count += 1
-            member = guild.get_member(user_id)
-            
-            # 检查是否是服务器所有者
-            is_owner = guild.owner_id == user_id if guild.owner_id else False
-            
-            if member:
-                if role in member.roles:
-                    # 用户有身份组，需要移除
-                    if is_owner:
-                        # 服务器所有者无法移除身份组（Discord限制）
-                        print(f'⚠️ 用户 {member.name} ({user_id}) 是服务器所有者，无法自动移除身份组（Discord限制）')
-                        # 标记为已处理（虽然实际上无法移除）
-                        already_removed_count += 1
-                    else:
-                        # 直接尝试移除
-                        try:
-                            await member.remove_roles(role)
-                            removed_count += 1
-                            print(f'✅ [checkexpired] 已移除用户 {member.name} ({user_id}) 的体验权限')
-                        except discord.Forbidden:
-                            print(f'❌ [checkexpired] 权限不足：无法移除用户 {member.name} ({user_id}) 的身份组')
-                            print(f'   提示：确保机器人的身份组在服务器身份组列表中位于会员身份组之上')
-                        except Exception as e:
-                            print(f'❌ [checkexpired] 移除用户 {member.name} ({user_id}) 权限时出错：{str(e)}')
-                else:
-                    # 用户没有身份组，可能已经被移除了
-                    already_removed_count += 1
-                    print(f'用户 {member.name} ({user_id}) 的身份组已被移除')
-            elif is_owner:
-                # 服务器所有者可能不在缓存中，但我们可以检测到
-                print(f'⚠️ 用户 {user_id} 是服务器所有者，无法自动移除身份组（Discord限制）')
-                already_removed_count += 1
-            else:
-                # 用户不在服务器中或不在缓存中
-                print(f'⚠️ 用户 {user_id} 不在服务器缓存中，但记录显示已过期')
-                print(f'   提示：用户可能已离开服务器，或者需要启用 members intent 才能检测')
-    
-    # 构建报告消息
-    report_parts = [f'✅ 检查完成！', f'📊 检查了 {checked_count} 个用户']
-    
-    if expired_count > 0:
-        report_parts.append(f'⏰ 发现 {expired_count} 个过期用户')
-        if removed_count > 0:
-            report_parts.append(f'🗑️ 移除了 {removed_count} 个过期权限')
-        if already_removed_count > 0:
-            report_parts.append(f'✅ {already_removed_count} 个用户的权限已被移除（可能之前已处理）')
-        
-        # 如果有过期用户但没有成功移除，说明有问题
-        failed_count = expired_count - removed_count - already_removed_count
-        if failed_count > 0:
-            report_parts.append(f'')
-            report_parts.append(f'⚠️ **警告**：有 {failed_count} 个过期用户的权限未能移除！')
-            report_parts.append(f'可能的原因：')
-            report_parts.append(f'1. 机器人的身份组位置低于会员身份组')
-            report_parts.append(f'2. 机器人没有"管理身份组"权限')
-            report_parts.append(f'3. 用户不在服务器缓存中')
-            report_parts.append(f'')
-            report_parts.append(f'💡 可以使用 `/removeuser <用户ID>` 命令删除该用户的记录')
+        if not member:
+            continue
+        if role in member.roles:
+            try:
+                await member.remove_roles(role, reason="限时身份组到期")
+            except discord.Forbidden:
+                continue
+        remove_role_claim(claim["user_id"], claim["role_id"])
+
+
+@expire_role_claims.before_loop
+async def before_expire_role_claims() -> None:
+    await bot.wait_until_ready()
+
+
+@bot.tree.error
+async def on_app_command_error(
+    interaction: discord.Interaction,
+    error: app_commands.AppCommandError,
+) -> None:
+    if isinstance(error, app_commands.MissingPermissions):
+        await send_interaction_error(interaction, "你没有权限使用这个命令。")
     else:
-        report_parts.append(f'✨ 没有发现过期权限')
-    
-    await interaction.followup.send('\n'.join(report_parts), ephemeral=True)
+        await send_interaction_error(interaction, f"命令执行失败：{error}")
 
-# ========== 身份组管理命令 ==========
 
-@bot.tree.command(name='addrole', description='添加身份组配置（仅管理员可用）')
+@bot.tree.command(name="addrole", description="添加可点击领取的身份组")
 @app_commands.checks.has_permissions(administrator=True)
-@app_commands.describe(role='要配置的身份组', days='有效期天数')
-async def add_role_config_cmd(interaction: discord.Interaction, role: discord.Role, days: int):
-    """添加身份组配置"""
-    if days <= 0:
-        await interaction.response.send_message('❌ 天数必须大于0！', ephemeral=True)
+@app_commands.describe(role="要发放的身份组", duration_days="有效天数；不填或填 0 表示不限时")
+async def add_role(
+    interaction: discord.Interaction,
+    role: discord.Role,
+    duration_days: Optional[int] = 0,
+) -> None:
+    if duration_days is not None and duration_days < 0:
+        await interaction.response.send_message("有效天数不能小于 0。", ephemeral=True)
         return
-    
-    add_role_config(role.id, role.name, days)
-    await interaction.response.send_message(
-        f'✅ 已添加身份组配置：\n'
-        f'身份组：{role.mention} ({role.name})\n'
-        f'有效期：{days} 天',
-        ephemeral=True
-    )
+    upsert_role_config(role, None if not duration_days else duration_days)
+    text = "不限时" if not duration_days else f"{duration_days} 天"
+    await interaction.response.send_message(f"已添加 {role.mention}，有效期：{text}。", ephemeral=True)
 
-@bot.tree.command(name='listroles', description='查看所有身份组配置（仅管理员可用）')
-@app_commands.checks.has_permissions(administrator=True)
-async def list_role_configs_cmd(interaction: discord.Interaction):
-    """查看所有身份组配置"""
-    configs = get_all_role_configs()
-    
-    if not configs:
-        await interaction.response.send_message('📋 当前没有配置的身份组', ephemeral=True)
-        return
-    
-    embed = discord.Embed(title='📋 身份组配置列表', color=discord.Color.blue())
-    guild = interaction.guild
-    
-    for role_id, role_name, duration_days in configs:
-        role = guild.get_role(role_id)
-        if role:
-            role_mention = role.mention
-        else:
-            role_mention = f'身份组已删除 (ID: {role_id})'
-        
-        embed.add_field(
-            name=role_name or f'ID: {role_id}',
-            value=f'身份组: {role_mention}\n有效期: {duration_days} 天',
-            inline=False
-        )
-    
-    await interaction.response.send_message(embed=embed, ephemeral=True)
 
-@bot.tree.command(name='removerole', description='删除身份组配置（仅管理员可用）')
+@bot.tree.command(name="removerole", description="删除可领取身份组配置")
 @app_commands.checks.has_permissions(administrator=True)
-@app_commands.describe(role='要删除配置的身份组')
-async def remove_role_config_cmd(interaction: discord.Interaction, role: discord.Role):
-    """删除身份组配置"""
-    config = get_role_config(role.id)
-    if not config:
-        await interaction.response.send_message(f'❌ 身份组 {role.mention} 没有配置', ephemeral=True)
-        return
-    
+async def remove_role(interaction: discord.Interaction, role: discord.Role) -> None:
     delete_role_config(role.id)
-    await interaction.response.send_message(
-        f'✅ 已删除身份组配置：{role.mention}',
-        ephemeral=True
-    )
+    await interaction.response.send_message(f"已删除 {role.mention} 的领取配置。", ephemeral=True)
 
-@bot.tree.command(name='givemember', description='赋予用户身份组（仅管理员可用）')
-@app_commands.checks.has_permissions(administrator=True)
-@app_commands.describe(member='要赋予身份组的用户', role='要赋予的身份组', days='有效期天数（可选，默认使用配置）')
-async def give_member_role_cmd(interaction: discord.Interaction, member: discord.Member, role: discord.Role, days: int = None):
-    """赋予用户身份组"""
-    # 检查身份组是否已配置
-    config = get_role_config(role.id)
-    if not config and days is None:
-        await interaction.response.send_message(
-            f'❌ 身份组 {role.mention} 未配置！\n'
-            f'请先使用 `/addrole` 配置身份组，或在此命令中指定天数。',
-            ephemeral=True
-        )
-        return
-    
-    # 确定天数
-    if days is None:
-        duration_days = config[2]  # 使用配置的天数
-    else:
-        if days <= 0:
-            await interaction.response.send_message('❌ 天数必须大于0！', ephemeral=True)
-            return
-        duration_days = days
-    
-    try:
-        # 赋予身份组
-        await member.add_roles(role)
-        
-        # 记录到数据库
-        end_time = add_user_role(member.id, role.id, duration_days)
-        
-        await interaction.response.send_message(
-            f'✅ 已赋予用户 {member.mention} 身份组 {role.mention}\n'
-            f'⏰ 有效期：{duration_days} 天\n'
-            f'📅 到期时间：{end_time.strftime("%Y-%m-%d %H:%M:%S")}',
-            ephemeral=True
-        )
-    except discord.Forbidden:
-        await interaction.response.send_message(
-            '❌ 错误：机器人没有权限赋予身份组！',
-            ephemeral=True
-        )
-    except Exception as e:
-        await interaction.response.send_message(
-            f'❌ 发生错误：{str(e)}',
-            ephemeral=True
-        )
 
-@bot.tree.command(name='checkmember', description='查看用户的所有身份组记录（仅管理员可用）')
+@bot.tree.command(name="listroles", description="查看可领取身份组配置")
 @app_commands.checks.has_permissions(administrator=True)
-@app_commands.describe(member='要查看的用户')
-async def check_member_roles_cmd(interaction: discord.Interaction, member: discord.Member):
-    """查看用户的所有身份组记录"""
-    records = get_user_roles(member.id)
-    
-    if not records:
-        await interaction.response.send_message(
-            f'📋 用户 {member.mention} 没有身份组记录',
-            ephemeral=True
-        )
+async def list_roles(interaction: discord.Interaction) -> None:
+    configs = list_role_configs()
+    if not configs:
+        await interaction.response.send_message("还没有配置身份组。", ephemeral=True)
         return
-    
+    lines = []
+    for config in configs:
+        role = interaction.guild.get_role(config.role_id) if interaction.guild else None
+        duration = "不限时" if config.duration_days is None else f"{config.duration_days} 天"
+        lines.append(f"- {(role.mention if role else config.role_name)}：{duration}")
+    await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+
+@bot.tree.command(name="setup_roles", description="发送身份组领取按钮面板")
+@app_commands.checks.has_permissions(administrator=True)
+async def setup_roles(interaction: discord.Interaction) -> None:
+    configs = list_role_configs()
+    if not configs:
+        await interaction.response.send_message("还没有配置身份组，请先使用 /addrole。", ephemeral=True)
+        return
     embed = discord.Embed(
-        title=f'📋 {member.display_name} 的身份组记录',
-        color=discord.Color.blue()
+        title="身份组领取",
+        description="点击下方按钮领取对应身份组。",
+        color=discord.Color.green(),
     )
-    
-    for record in records:
-        record_id, role_id, start_time_str, end_time_str, duration_days, role_name = record
-        start_time = datetime.fromisoformat(start_time_str)
-        end_time = datetime.fromisoformat(end_time_str)
-        now = datetime.now()
-        
-        role = interaction.guild.get_role(role_id)
-        if role:
-            role_display = role.mention
-        else:
-            role_display = f'身份组已删除 (ID: {role_id})'
-        
-        if now >= end_time:
-            status = '⏰ 已过期'
-        else:
-            remaining = end_time - now
-            days = remaining.days
-            hours = remaining.seconds // 3600
-            status = f'⏳ 剩余 {days}天{hours}小时'
-        
-        embed.add_field(
-            name=f'{role_name or f"ID: {role_id}"} (记录ID: {record_id})',
-            value=(
-                f'身份组: {role_display}\n'
-                f'开始: {start_time.strftime("%Y-%m-%d %H:%M:%S")}\n'
-                f'到期: {end_time.strftime("%Y-%m-%d %H:%M:%S")}\n'
-                f'状态: {status}'
-            ),
-            inline=False
-        )
-    
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    await interaction.response.send_message(embed=embed, view=RoleClaimView(configs))
 
-@bot.tree.command(name='listmembers', description='查看所有有身份组记录的用户（仅管理员可用）')
+
+@bot.tree.command(name="setup_private", description="发送私密频道申请按钮面板")
 @app_commands.checks.has_permissions(administrator=True)
-async def list_members_with_roles_cmd(interaction: discord.Interaction):
-    """查看所有有身份组记录的用户"""
-    await interaction.response.defer(ephemeral=True)
-    
-    active_roles = get_all_active_user_roles()
-    
-    if not active_roles:
-        await interaction.followup.send('📋 当前没有活跃的身份组记录', ephemeral=True)
-        return
-    
-    guild = interaction.guild
-    
-    # 按用户分组
-    user_records = {}
-    for record in active_roles:
-        record_id, user_id, role_id, start_time_str, end_time_str, duration_days, role_name = record
-        if user_id not in user_records:
-            user_records[user_id] = []
-        user_records[user_id].append(record)
-    
-    # 转换为列表并按用户ID排序
-    user_list = list(user_records.items())
-    user_list.sort(key=lambda x: x[0])
-    
-    # 每页显示10个用户（Discord embed最多25个字段，留一些余量）
-    items_per_page = 10
-    total_pages = (len(user_list) + items_per_page - 1) // items_per_page
-    
-    # 生成所有页面
-    pages = []
-    for page_num in range(total_pages):
-        start_idx = page_num * items_per_page
-        end_idx = min(start_idx + items_per_page, len(user_list))
-        
-        embed = discord.Embed(
-            title='📋 活跃身份组记录',
-            description=f'共 {len(user_list)} 个用户',
-            color=discord.Color.blue()
-        )
-        
-        for user_id, records in user_list[start_idx:end_idx]:
-            member = guild.get_member(user_id)
-            if member:
-                username = member.display_name
-            else:
-                username = f'用户ID: {user_id}'
-            
-            roles_info = []
-            for record in records:
-                record_id, _, role_id, _, end_time_str, _, role_name = record
-                end_time = datetime.fromisoformat(end_time_str)
-                remaining = end_time - datetime.now()
-                days = remaining.days
-                hours = remaining.seconds // 3600
-                
-                role = guild.get_role(role_id)
-                if role:
-                    role_display = role.name
-                else:
-                    role_display = f'ID: {role_id}'
-                
-                roles_info.append(f'{role_display}: 剩余{days}天{hours}小时')
-            
-            embed.add_field(
-                name=username,
-                value='\n'.join(roles_info) if roles_info else '无身份组信息',
-                inline=False
-            )
-        
-        embed.set_footer(text=f'第 {page_num + 1} 页，共 {total_pages} 页')
-        pages.append(embed)
-    
-    # 发送第一页
-    if total_pages > 1:
-        view = PaginatedView(pages, initial_page=0)
-        await interaction.followup.send(embed=pages[0], view=view, ephemeral=True)
-    else:
-        await interaction.followup.send(embed=pages[0], ephemeral=True)
+async def setup_private(interaction: discord.Interaction) -> None:
+    embed = discord.Embed(
+        title="私密频道申请",
+        description="点击按钮提交申请，管理员或服务器主审核通过后会自动创建仅你可见的频道。",
+        color=discord.Color.blurple(),
+    )
+    await interaction.response.send_message(embed=embed, view=PrivateRequestView())
 
-# 运行机器人
-if __name__ == '__main__':
-    if not TOKEN:
-        print('错误：请在 .env 文件中设置 DISCORD_TOKEN')
-    elif not GUILD_ID or not VIP_ROLE_ID:
-        print('错误：请在 .env 文件中设置 GUILD_ID 和 VIP_ROLE_ID')
-    else:
-        bot.run(TOKEN)
 
+@bot.tree.command(name="ask", description="直接向 AI 提问")
+@app_commands.describe(question="要发送给 AI 的问题")
+async def ask(interaction: discord.Interaction, question: str) -> None:
+    await interaction.response.defer(thinking=True)
+    try:
+        reply = await ask_ai(question, interaction.user.display_name)
+    except Exception as exc:
+        reply = f"AI 接口调用失败：{exc}"
+    await interaction.followup.send(reply[:2000])
+
+
+if __name__ == "__main__":
+    init_db()
+    if not DISCORD_TOKEN:
+        raise SystemExit("请在 .env 中设置 DISCORD_TOKEN")
+    if not GUILD_ID:
+        raise SystemExit("请在 .env 中设置 GUILD_ID")
+    bot.run(DISCORD_TOKEN)
