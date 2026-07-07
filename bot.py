@@ -1,4 +1,3 @@
-import asyncio
 import os
 import sqlite3
 from dataclasses import dataclass
@@ -16,15 +15,15 @@ load_dotenv()
 
 DB_PATH = os.getenv("DB_PATH", "discord_bot.db")
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
-GUILD_ID = int(os.getenv("GUILD_ID", "0") or "0")
-REVIEW_CHANNEL_ID = int(os.getenv("REVIEW_CHANNEL_ID", "0") or "0")
-PRIVATE_CATEGORY_ID = int(os.getenv("PRIVATE_CATEGORY_ID", "0") or "0")
-ADMIN_ROLE_ID = int(os.getenv("ADMIN_ROLE_ID", "0") or "0")
 
-DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
-DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
-DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
-AI_SYSTEM_PROMPT = os.getenv(
+ENV_GUILD_ID = int(os.getenv("GUILD_ID", "0") or "0")
+ENV_REVIEW_CHANNEL_ID = int(os.getenv("REVIEW_CHANNEL_ID", "0") or "0")
+ENV_PRIVATE_CATEGORY_ID = int(os.getenv("PRIVATE_CATEGORY_ID", "0") or "0")
+ENV_ADMIN_ROLE_ID = int(os.getenv("ADMIN_ROLE_ID", "0") or "0")
+ENV_DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
+ENV_DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
+ENV_DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+ENV_AI_SYSTEM_PROMPT = os.getenv(
     "AI_SYSTEM_PROMPT",
     "你是 Discord 服务器里的中文 AI 助手。回答要简洁、友好、直接。",
 )
@@ -38,22 +37,35 @@ def iso_now() -> str:
     return now_utc().isoformat()
 
 
-def parse_dt(value: Optional[str]) -> Optional[datetime]:
-    if not value:
-        return None
-    return datetime.fromisoformat(value)
-
-
 def connect_db() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
 
 
+def ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+    columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in columns:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
+
+
 def init_db() -> None:
     with connect_db() as conn:
         conn.executescript(
             """
+            CREATE TABLE IF NOT EXISTS guild_settings (
+                guild_id INTEGER PRIMARY KEY,
+                review_channel_id INTEGER,
+                private_category_id INTEGER,
+                admin_role_id INTEGER,
+                deepseek_api_key TEXT,
+                deepseek_base_url TEXT,
+                deepseek_model TEXT,
+                ai_system_prompt TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS role_configs (
                 role_id INTEGER PRIMARY KEY,
                 role_name TEXT NOT NULL,
@@ -85,6 +97,20 @@ def init_db() -> None:
             );
             """
         )
+        ensure_column(conn, "role_configs", "guild_id", "guild_id INTEGER DEFAULT 0")
+        ensure_column(conn, "role_claims", "guild_id", "guild_id INTEGER DEFAULT 0")
+
+
+@dataclass
+class GuildSettings:
+    guild_id: int
+    review_channel_id: int
+    private_category_id: int
+    admin_role_id: int
+    deepseek_api_key: str
+    deepseek_base_url: str
+    deepseek_model: str
+    ai_system_prompt: str
 
 
 @dataclass
@@ -94,18 +120,86 @@ class RoleConfig:
     duration_days: Optional[int]
 
 
-def upsert_role_config(role: discord.Role, duration_days: Optional[int]) -> None:
+def default_settings(guild_id: int = 0) -> GuildSettings:
+    return GuildSettings(
+        guild_id=guild_id,
+        review_channel_id=ENV_REVIEW_CHANNEL_ID,
+        private_category_id=ENV_PRIVATE_CATEGORY_ID,
+        admin_role_id=ENV_ADMIN_ROLE_ID,
+        deepseek_api_key=ENV_DEEPSEEK_API_KEY,
+        deepseek_base_url=ENV_DEEPSEEK_BASE_URL,
+        deepseek_model=ENV_DEEPSEEK_MODEL,
+        ai_system_prompt=ENV_AI_SYSTEM_PROMPT,
+    )
+
+
+def get_settings(guild_id: Optional[int]) -> GuildSettings:
+    if not guild_id:
+        return default_settings(0)
+    with connect_db() as conn:
+        row = conn.execute("SELECT * FROM guild_settings WHERE guild_id = ?", (guild_id,)).fetchone()
+    base = default_settings(guild_id)
+    if not row:
+        return base
+    return GuildSettings(
+        guild_id=guild_id,
+        review_channel_id=row["review_channel_id"] or base.review_channel_id,
+        private_category_id=row["private_category_id"] or base.private_category_id,
+        admin_role_id=row["admin_role_id"] or base.admin_role_id,
+        deepseek_api_key=row["deepseek_api_key"] or base.deepseek_api_key,
+        deepseek_base_url=row["deepseek_base_url"] or base.deepseek_base_url,
+        deepseek_model=row["deepseek_model"] or base.deepseek_model,
+        ai_system_prompt=row["ai_system_prompt"] or base.ai_system_prompt,
+    )
+
+
+def upsert_settings(guild_id: int, **values: object) -> None:
+    if not values:
+        return
+    allowed = {
+        "review_channel_id",
+        "private_category_id",
+        "admin_role_id",
+        "deepseek_api_key",
+        "deepseek_base_url",
+        "deepseek_model",
+        "ai_system_prompt",
+    }
+    filtered = {key: value for key, value in values.items() if key in allowed}
+    if not filtered:
+        return
+
+    now = iso_now()
+    columns = ["guild_id", *filtered.keys(), "created_at", "updated_at"]
+    placeholders = ", ".join("?" for _ in columns)
+    updates = ", ".join(f"{key} = excluded.{key}" for key in filtered)
+    params = [guild_id, *filtered.values(), now, now]
+    with connect_db() as conn:
+        conn.execute(
+            f"""
+            INSERT INTO guild_settings ({", ".join(columns)})
+            VALUES ({placeholders})
+            ON CONFLICT(guild_id) DO UPDATE SET
+                {updates},
+                updated_at = excluded.updated_at
+            """,
+            params,
+        )
+
+
+def upsert_role_config(guild_id: int, role: discord.Role, duration_days: Optional[int]) -> None:
     with connect_db() as conn:
         conn.execute(
             """
-            INSERT INTO role_configs (role_id, role_name, duration_days, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO role_configs (guild_id, role_id, role_name, duration_days, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(role_id) DO UPDATE SET
+                guild_id = excluded.guild_id,
                 role_name = excluded.role_name,
                 duration_days = excluded.duration_days,
                 updated_at = excluded.updated_at
             """,
-            (role.id, role.name, duration_days, iso_now(), iso_now()),
+            (guild_id, role.id, role.name, duration_days, iso_now(), iso_now()),
         )
 
 
@@ -114,10 +208,16 @@ def delete_role_config(role_id: int) -> None:
         conn.execute("DELETE FROM role_configs WHERE role_id = ?", (role_id,))
 
 
-def list_role_configs() -> list[RoleConfig]:
+def list_role_configs(guild_id: int) -> list[RoleConfig]:
     with connect_db() as conn:
         rows = conn.execute(
-            "SELECT role_id, role_name, duration_days FROM role_configs ORDER BY rowid"
+            """
+            SELECT role_id, role_name, duration_days
+            FROM role_configs
+            WHERE guild_id IN (?, 0)
+            ORDER BY rowid
+            """,
+            (guild_id,),
         ).fetchall()
     return [RoleConfig(row["role_id"], row["role_name"], row["duration_days"]) for row in rows]
 
@@ -133,21 +233,24 @@ def get_role_config(role_id: int) -> Optional[RoleConfig]:
     return RoleConfig(row["role_id"], row["role_name"], row["duration_days"])
 
 
-def record_role_claim(user_id: int, role_id: int, duration_days: Optional[int]) -> Optional[datetime]:
-    expires_at = None
-    if duration_days is not None:
-        expires_at = now_utc() + timedelta(days=duration_days)
-
+def record_role_claim(
+    guild_id: int,
+    user_id: int,
+    role_id: int,
+    duration_days: Optional[int],
+) -> Optional[datetime]:
+    expires_at = now_utc() + timedelta(days=duration_days) if duration_days is not None else None
     with connect_db() as conn:
         conn.execute(
             """
-            INSERT INTO role_claims (user_id, role_id, claimed_at, expires_at)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO role_claims (guild_id, user_id, role_id, claimed_at, expires_at)
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(user_id, role_id) DO UPDATE SET
+                guild_id = excluded.guild_id,
                 claimed_at = excluded.claimed_at,
                 expires_at = excluded.expires_at
             """,
-            (user_id, role_id, iso_now(), expires_at.isoformat() if expires_at else None),
+            (guild_id, user_id, role_id, iso_now(), expires_at.isoformat() if expires_at else None),
         )
     return expires_at
 
@@ -161,7 +264,7 @@ def list_expired_claims() -> list[sqlite3.Row]:
     with connect_db() as conn:
         return conn.execute(
             """
-            SELECT user_id, role_id, expires_at
+            SELECT guild_id, user_id, role_id
             FROM role_claims
             WHERE expires_at IS NOT NULL AND expires_at <= ?
             """,
@@ -183,10 +286,7 @@ def create_private_request(user_id: int, guild_id: int, reason: Optional[str]) -
 
 def get_private_request(request_id: int) -> Optional[sqlite3.Row]:
     with connect_db() as conn:
-        return conn.execute(
-            "SELECT * FROM private_channel_requests WHERE id = ?",
-            (request_id,),
-        ).fetchone()
+        return conn.execute("SELECT * FROM private_channel_requests WHERE id = ?", (request_id,)).fetchone()
 
 
 def latest_pending_private_request(user_id: int, guild_id: int) -> Optional[sqlite3.Row]:
@@ -204,9 +304,7 @@ def latest_pending_private_request(user_id: int, guild_id: int) -> Optional[sqli
 
 def list_pending_private_request_ids() -> list[int]:
     with connect_db() as conn:
-        rows = conn.execute(
-            "SELECT id FROM private_channel_requests WHERE status = 'pending'"
-        ).fetchall()
+        rows = conn.execute("SELECT id FROM private_channel_requests WHERE status = 'pending'").fetchall()
     return [int(row["id"]) for row in rows]
 
 
@@ -232,15 +330,18 @@ intents = discord.Intents.default()
 intents.message_content = True
 intents.members = True
 bot = commands.Bot(command_prefix="!", intents=intents)
-ai_client = AsyncOpenAI(api_key=DEEPSEEK_API_KEY or "missing", base_url=DEEPSEEK_BASE_URL)
+views_registered = False
+
+
+def require_guild(interaction: discord.Interaction) -> Optional[discord.Guild]:
+    return interaction.guild
 
 
 def is_reviewer(member: discord.Member) -> bool:
-    if member.guild.owner_id == member.id:
+    settings = get_settings(member.guild.id)
+    if member.guild.owner_id == member.id or member.guild_permissions.administrator:
         return True
-    if member.guild_permissions.administrator:
-        return True
-    return bool(ADMIN_ROLE_ID and any(role.id == ADMIN_ROLE_ID for role in member.roles))
+    return bool(settings.admin_role_id and any(role.id == settings.admin_role_id for role in member.roles))
 
 
 async def send_interaction_error(interaction: discord.Interaction, message: str) -> None:
@@ -252,7 +353,6 @@ async def send_interaction_error(interaction: discord.Interaction, message: str)
 
 class RoleClaimButton(discord.ui.Button):
     def __init__(self, config: RoleConfig):
-        label = config.role_name
         if config.duration_days is None:
             label = f"{config.role_name}（不限时）"
         else:
@@ -281,18 +381,12 @@ class RoleClaimButton(discord.ui.Button):
             await send_interaction_error(interaction, "机器人没有权限发放这个身份组，请把机器人身份组移动到目标身份组上方。")
             return
 
-        expires_at = record_role_claim(interaction.user.id, role.id, config.duration_days)
+        expires_at = record_role_claim(interaction.guild.id, interaction.user.id, role.id, config.duration_days)
         if expires_at:
             expire_text = expires_at.astimezone().strftime("%Y-%m-%d %H:%M:%S")
-            await interaction.response.send_message(
-                f"已领取 {role.mention}，到期时间：{expire_text}",
-                ephemeral=True,
-            )
+            await interaction.response.send_message(f"已领取 {role.mention}，到期时间：{expire_text}", ephemeral=True)
         else:
-            await interaction.response.send_message(
-                f"已领取 {role.mention}，该身份组不限时。",
-                ephemeral=True,
-            )
+            await interaction.response.send_message(f"已领取 {role.mention}，该身份组不限时。", ephemeral=True)
 
 
 class RoleClaimView(discord.ui.View):
@@ -321,10 +415,7 @@ class PrivateRequestButton(discord.ui.Button):
             return
 
         request_id = create_private_request(interaction.user.id, interaction.guild.id, None)
-        await interaction.response.send_message(
-            f"已提交私密频道申请 #{request_id}，请等待管理员审核。",
-            ephemeral=True,
-        )
+        await interaction.response.send_message(f"已提交私密频道申请 #{request_id}，请等待管理员审核。", ephemeral=True)
         await notify_reviewers(interaction.guild, interaction.user, request_id)
 
 
@@ -348,7 +439,6 @@ class ReviewButton(discord.ui.Button):
         if not interaction.guild or not isinstance(interaction.user, discord.Member):
             await send_interaction_error(interaction, "审核只能在服务器里操作。")
             return
-
         if not is_reviewer(interaction.user):
             await send_interaction_error(interaction, "你没有审核权限。")
             return
@@ -407,6 +497,7 @@ async def create_private_channel(
     requester: discord.Member,
     request_id: int,
 ) -> discord.TextChannel:
+    settings = get_settings(guild.id)
     overwrites: dict[discord.abc.Snowflake, discord.PermissionOverwrite] = {
         guild.default_role: discord.PermissionOverwrite(view_channel=False),
         requester: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True),
@@ -421,7 +512,7 @@ async def create_private_channel(
                 read_message_history=True,
             )
 
-    category = guild.get_channel(PRIVATE_CATEGORY_ID) if PRIVATE_CATEGORY_ID else None
+    category = guild.get_channel(settings.private_category_id) if settings.private_category_id else None
     safe_name = requester.display_name.lower().replace(" ", "-")[:32]
     return await guild.create_text_channel(
         name=f"private-{safe_name}-{request_id}",
@@ -432,7 +523,8 @@ async def create_private_channel(
 
 
 async def notify_reviewers(guild: discord.Guild, user: discord.abc.User, request_id: int) -> None:
-    channel = guild.get_channel(REVIEW_CHANNEL_ID) if REVIEW_CHANNEL_ID else None
+    settings = get_settings(guild.id)
+    channel = guild.get_channel(settings.review_channel_id) if settings.review_channel_id else None
     if channel is None:
         channel = guild.system_channel
     if channel is None or not isinstance(channel, discord.abc.Messageable):
@@ -444,8 +536,8 @@ async def notify_reviewers(guild: discord.Guild, user: discord.abc.User, request
         return
 
     mention = ""
-    if ADMIN_ROLE_ID:
-        role = guild.get_role(ADMIN_ROLE_ID)
+    if settings.admin_role_id:
+        role = guild.get_role(settings.admin_role_id)
         mention = role.mention if role else ""
     owner_mention = f"<@{guild.owner_id}>" if guild.owner_id else ""
     embed = discord.Embed(
@@ -462,14 +554,16 @@ async def notify_reviewers(guild: discord.Guild, user: discord.abc.User, request
     )
 
 
-async def ask_ai(prompt: str, user_name: str) -> str:
-    if not DEEPSEEK_API_KEY:
-        return "还没有配置 DEEPSEEK_API_KEY，暂时不能聊天。"
+async def ask_ai(prompt: str, user_name: str, guild_id: Optional[int]) -> str:
+    settings = get_settings(guild_id)
+    if not settings.deepseek_api_key:
+        return "还没有配置 DeepSeek API Key。管理员可用 `/config_ai` 配置。"
 
-    response = await ai_client.chat.completions.create(
-        model=DEEPSEEK_MODEL,
+    client = AsyncOpenAI(api_key=settings.deepseek_api_key, base_url=settings.deepseek_base_url)
+    response = await client.chat.completions.create(
+        model=settings.deepseek_model,
         messages=[
-            {"role": "system", "content": AI_SYSTEM_PROMPT},
+            {"role": "system", "content": settings.ai_system_prompt},
             {"role": "user", "content": f"{user_name}: {prompt}"},
         ],
         temperature=0.7,
@@ -487,15 +581,19 @@ async def send_long_message(target: discord.abc.Messageable, content: str) -> No
 
 @bot.event
 async def on_ready() -> None:
+    global views_registered
     init_db()
-    bot.add_view(PrivateRequestView())
-    configs = list_role_configs()
-    if configs:
-        bot.add_view(RoleClaimView(configs))
-    for request_id in list_pending_private_request_ids():
-        bot.add_view(ReviewView(request_id))
-    if GUILD_ID:
-        guild = discord.Object(id=GUILD_ID)
+    if not views_registered:
+        bot.add_view(PrivateRequestView())
+        for guild in bot.guilds:
+            configs = list_role_configs(guild.id)
+            if configs:
+                bot.add_view(RoleClaimView(configs))
+        for request_id in list_pending_private_request_ids():
+            bot.add_view(ReviewView(request_id))
+        views_registered = True
+    if ENV_GUILD_ID:
+        guild = discord.Object(id=ENV_GUILD_ID)
         bot.tree.copy_global_to(guild=guild)
         await bot.tree.sync(guild=guild)
     else:
@@ -524,9 +622,10 @@ async def on_message(message: discord.Message) -> None:
     if not prompt:
         prompt = "你好"
 
+    guild_id = message.guild.id if message.guild else None
     async with message.channel.typing():
         try:
-            reply = await ask_ai(prompt, message.author.display_name)
+            reply = await ask_ai(prompt, message.author.display_name, guild_id)
         except Exception as exc:
             reply = f"AI 接口调用失败：{exc}"
     await send_long_message(message.channel, reply)
@@ -534,13 +633,11 @@ async def on_message(message: discord.Message) -> None:
 
 @tasks.loop(minutes=1)
 async def expire_role_claims() -> None:
-    if not GUILD_ID:
-        return
-    guild = bot.get_guild(GUILD_ID)
-    if not guild:
-        return
-
     for claim in list_expired_claims():
+        guild_id = claim["guild_id"] or ENV_GUILD_ID
+        guild = bot.get_guild(guild_id)
+        if not guild:
+            continue
         member = guild.get_member(claim["user_id"])
         role = guild.get_role(claim["role_id"])
         if not role:
@@ -572,6 +669,97 @@ async def on_app_command_error(
         await send_interaction_error(interaction, f"命令执行失败：{error}")
 
 
+@bot.tree.command(name="config_panel", description="查看当前机器人控制面板配置")
+@app_commands.checks.has_permissions(administrator=True)
+async def config_panel(interaction: discord.Interaction) -> None:
+    guild = require_guild(interaction)
+    if not guild:
+        await send_interaction_error(interaction, "这个命令只能在服务器里使用。")
+        return
+    settings = get_settings(guild.id)
+    review_channel = guild.get_channel(settings.review_channel_id) if settings.review_channel_id else None
+    category = guild.get_channel(settings.private_category_id) if settings.private_category_id else None
+    admin_role = guild.get_role(settings.admin_role_id) if settings.admin_role_id else None
+    embed = discord.Embed(title="机器人控制面板", color=discord.Color.blurple())
+    embed.add_field(name="审核频道", value=review_channel.mention if review_channel else "未设置", inline=False)
+    embed.add_field(name="私密频道分类", value=category.name if category else "未设置", inline=False)
+    embed.add_field(name="审核身份组", value=admin_role.mention if admin_role else "未设置", inline=False)
+    embed.add_field(name="DeepSeek", value="已配置" if settings.deepseek_api_key else "未配置", inline=False)
+    embed.add_field(name="AI 模型", value=settings.deepseek_model, inline=False)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="config_channels", description="配置审核频道和私密频道分类")
+@app_commands.checks.has_permissions(administrator=True)
+async def config_channels(
+    interaction: discord.Interaction,
+    review_channel: discord.TextChannel,
+    private_category: Optional[discord.CategoryChannel] = None,
+) -> None:
+    guild = require_guild(interaction)
+    if not guild:
+        await send_interaction_error(interaction, "这个命令只能在服务器里使用。")
+        return
+    upsert_settings(
+        guild.id,
+        review_channel_id=review_channel.id,
+        private_category_id=private_category.id if private_category else None,
+    )
+    category_text = private_category.name if private_category else "未设置"
+    await interaction.response.send_message(
+        f"已保存：审核频道 {review_channel.mention}，私密频道分类 {category_text}。",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="config_admin", description="配置可审核私密频道申请的管理员身份组")
+@app_commands.checks.has_permissions(administrator=True)
+async def config_admin(interaction: discord.Interaction, role: discord.Role) -> None:
+    guild = require_guild(interaction)
+    if not guild:
+        await send_interaction_error(interaction, "这个命令只能在服务器里使用。")
+        return
+    upsert_settings(guild.id, admin_role_id=role.id)
+    await interaction.response.send_message(f"已保存审核身份组：{role.mention}。", ephemeral=True)
+
+
+@bot.tree.command(name="config_ai", description="配置 DeepSeek API")
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(
+    api_key="DeepSeek API Key",
+    model="模型名，默认 deepseek-chat",
+    base_url="DeepSeek OpenAI-compatible API 地址",
+)
+async def config_ai(
+    interaction: discord.Interaction,
+    api_key: str,
+    model: Optional[str] = "deepseek-chat",
+    base_url: Optional[str] = "https://api.deepseek.com",
+) -> None:
+    guild = require_guild(interaction)
+    if not guild:
+        await send_interaction_error(interaction, "这个命令只能在服务器里使用。")
+        return
+    upsert_settings(
+        guild.id,
+        deepseek_api_key=api_key,
+        deepseek_model=model or "deepseek-chat",
+        deepseek_base_url=base_url or "https://api.deepseek.com",
+    )
+    await interaction.response.send_message("已保存 DeepSeek 配置。", ephemeral=True)
+
+
+@bot.tree.command(name="config_prompt", description="配置 AI 系统提示词")
+@app_commands.checks.has_permissions(administrator=True)
+async def config_prompt(interaction: discord.Interaction, prompt: str) -> None:
+    guild = require_guild(interaction)
+    if not guild:
+        await send_interaction_error(interaction, "这个命令只能在服务器里使用。")
+        return
+    upsert_settings(guild.id, ai_system_prompt=prompt)
+    await interaction.response.send_message("已保存 AI 系统提示词。", ephemeral=True)
+
+
 @bot.tree.command(name="addrole", description="添加可点击领取的身份组")
 @app_commands.checks.has_permissions(administrator=True)
 @app_commands.describe(role="要发放的身份组", duration_days="有效天数；不填或填 0 表示不限时")
@@ -580,10 +768,14 @@ async def add_role(
     role: discord.Role,
     duration_days: Optional[int] = 0,
 ) -> None:
+    guild = require_guild(interaction)
+    if not guild:
+        await send_interaction_error(interaction, "这个命令只能在服务器里使用。")
+        return
     if duration_days is not None and duration_days < 0:
         await interaction.response.send_message("有效天数不能小于 0。", ephemeral=True)
         return
-    upsert_role_config(role, None if not duration_days else duration_days)
+    upsert_role_config(guild.id, role, None if not duration_days else duration_days)
     text = "不限时" if not duration_days else f"{duration_days} 天"
     await interaction.response.send_message(f"已添加 {role.mention}，有效期：{text}。", ephemeral=True)
 
@@ -598,13 +790,17 @@ async def remove_role(interaction: discord.Interaction, role: discord.Role) -> N
 @bot.tree.command(name="listroles", description="查看可领取身份组配置")
 @app_commands.checks.has_permissions(administrator=True)
 async def list_roles(interaction: discord.Interaction) -> None:
-    configs = list_role_configs()
+    guild = require_guild(interaction)
+    if not guild:
+        await send_interaction_error(interaction, "这个命令只能在服务器里使用。")
+        return
+    configs = list_role_configs(guild.id)
     if not configs:
         await interaction.response.send_message("还没有配置身份组。", ephemeral=True)
         return
     lines = []
     for config in configs:
-        role = interaction.guild.get_role(config.role_id) if interaction.guild else None
+        role = guild.get_role(config.role_id)
         duration = "不限时" if config.duration_days is None else f"{config.duration_days} 天"
         lines.append(f"- {(role.mention if role else config.role_name)}：{duration}")
     await interaction.response.send_message("\n".join(lines), ephemeral=True)
@@ -613,15 +809,15 @@ async def list_roles(interaction: discord.Interaction) -> None:
 @bot.tree.command(name="setup_roles", description="发送身份组领取按钮面板")
 @app_commands.checks.has_permissions(administrator=True)
 async def setup_roles(interaction: discord.Interaction) -> None:
-    configs = list_role_configs()
+    guild = require_guild(interaction)
+    if not guild:
+        await send_interaction_error(interaction, "这个命令只能在服务器里使用。")
+        return
+    configs = list_role_configs(guild.id)
     if not configs:
         await interaction.response.send_message("还没有配置身份组，请先使用 /addrole。", ephemeral=True)
         return
-    embed = discord.Embed(
-        title="身份组领取",
-        description="点击下方按钮领取对应身份组。",
-        color=discord.Color.green(),
-    )
+    embed = discord.Embed(title="身份组领取", description="点击下方按钮领取对应身份组。", color=discord.Color.green())
     await interaction.response.send_message(embed=embed, view=RoleClaimView(configs))
 
 
@@ -640,8 +836,9 @@ async def setup_private(interaction: discord.Interaction) -> None:
 @app_commands.describe(question="要发送给 AI 的问题")
 async def ask(interaction: discord.Interaction, question: str) -> None:
     await interaction.response.defer(thinking=True)
+    guild_id = interaction.guild.id if interaction.guild else None
     try:
-        reply = await ask_ai(question, interaction.user.display_name)
+        reply = await ask_ai(question, interaction.user.display_name, guild_id)
     except Exception as exc:
         reply = f"AI 接口调用失败：{exc}"
     await interaction.followup.send(reply[:2000])
@@ -650,7 +847,5 @@ async def ask(interaction: discord.Interaction, question: str) -> None:
 if __name__ == "__main__":
     init_db()
     if not DISCORD_TOKEN:
-        raise SystemExit("请在 .env 中设置 DISCORD_TOKEN")
-    if not GUILD_ID:
-        raise SystemExit("请在 .env 中设置 GUILD_ID")
+        raise SystemExit("请在部署环境或 .env 中设置 DISCORD_TOKEN。机器人上线后，其余配置可在 Discord 控制面板里设置。")
     bot.run(DISCORD_TOKEN)

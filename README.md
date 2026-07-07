@@ -21,6 +21,8 @@ copy env.example .env
 python bot.py
 ```
 
+机器人上线前只必须配置 `DISCORD_TOKEN`。上线后，审核频道、私密频道分类、管理员角色、DeepSeek API Key、AI 模型和系统提示词都可以直接在 Discord 里用控制面板命令配置，不需要反复改配置文件。
+
 ## Discord 权限
 
 邀请机器人时至少勾选：
@@ -41,19 +43,52 @@ python bot.py
 
 机器人身份组必须排在它要发放的身份组上方，否则 Discord 会拒绝发放身份组。
 
+## Discord 控制面板配置
+
+管理员在服务器里使用：
+
+```text
+/config_panel
+```
+
+查看当前配置。
+
+配置审核频道和私密频道分类：
+
+```text
+/config_channels review_channel:#审核频道 private_category:私密分类
+```
+
+配置可审核的管理员身份组：
+
+```text
+/config_admin role:@管理员
+```
+
+配置 DeepSeek：
+
+```text
+/config_ai api_key:你的Key model:deepseek-chat base_url:https://api.deepseek.com
+```
+
+配置 AI 系统提示词：
+
+```text
+/config_prompt prompt:你是一个简洁友好的中文助手
+```
+
+服务器主和拥有 Administrator 权限的成员始终可以审核私密频道申请；`/config_admin` 配置的是额外允许审核的身份组。
+
 ## 环境变量
 
 见 `env.example`。
 
 关键配置：
 
-- `DISCORD_TOKEN`：Discord 机器人 Token
-- `GUILD_ID`：服务器 ID
-- `REVIEW_CHANNEL_ID`：审核消息发送频道；不填时尝试使用服务器系统频道
-- `PRIVATE_CATEGORY_ID`：同意后创建私密频道的分类；可不填
-- `ADMIN_ROLE_ID`：可审核的管理员身份组；服务器主和 Administrator 权限用户始终可审核
-- `DEEPSEEK_API_KEY`：DeepSeek API Key
-- `DEEPSEEK_MODEL`：默认 `deepseek-chat`
+- `DISCORD_TOKEN`：必填，机器人上线前必须知道
+- `GUILD_ID`：可选，只用于让单个服务器更快同步斜杠命令
+- `DB_PATH`：可选，SQLite 数据库路径
+- `REVIEW_CHANNEL_ID`、`PRIVATE_CATEGORY_ID`、`ADMIN_ROLE_ID`、`DEEPSEEK_API_KEY`：可选 fallback，推荐用 Discord 控制面板配置
 
 ## 使用流程
 
@@ -93,6 +128,7 @@ python bot.py
 
 保存内容包括：
 
+- Discord 控制面板配置
 - 身份组按钮配置
 - 用户领取身份组记录和到期时间
 - 私密频道申请、审核状态和创建出的频道 ID
